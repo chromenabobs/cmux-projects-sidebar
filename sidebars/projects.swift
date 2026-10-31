@@ -106,6 +106,14 @@ func kindElapsed(_ w) -> Int {
     return max(0, clock.epoch - t)
 }
 
+// Epoch the kind last changed, 0 when nothing has been pushed.
+func kindEpoch(_ w) -> Int {
+    if w.progress == nil { return 0 }
+    let t = Int(w.progress.value * 100000000) + 1780000000
+    if t <= 1780000000 { return 0 }
+    return t
+}
+
 // ---------------------------------------------------------------- state
 
 // RUNNING | PERMISSION | QUESTION | WAITING | DONE | IDLE
@@ -119,8 +127,16 @@ func stateOf(_ w) -> String {
     // the moment it is answered.
     if a != "ended" && k == "PERMISSION" { return "PERMISSION" }
     if a != "ended" && k == "QUESTION" { return "QUESTION" }
-    if a == "working" { return "RUNNING" }
+    if a == "working" {
+        // cmux can miss the end of a turn and report "working" for good (seen
+        // after a SubagentStop that arrived once the turn was over). Our Stop
+        // hook is the later word when it is newer than cmux's working start;
+        // a turn that really starts again moves that start past it.
+        if k == "DONE" && kindEpoch(w) >= workingSince(w) { return "DONE" }
+        return "RUNNING"
+    }
     if a == "ended" { return "IDLE" }
+
     if a == "needs_input" { return k == "DONE" ? "DONE" : "WAITING" }
     if a == "idle" { return "DONE" }
     // cmux has no record for this workspace: trust our label alone.
@@ -446,9 +462,28 @@ func tabState(_ w, _ tid: String) -> String {
     let k = tabPart(w, tid, 1)
     if k == "P" { return "PERMISSION" }
     if k == "Q" { return "QUESTION" }
-    if a == "working" { return "RUNNING" }
+    if a == "working" {
+        // Same stale-"working" guard as stateOf, per tab: our done is newer.
+        if k == "D" && tabKindEpoch(w, tid) > 0 && tabKindEpoch(w, tid) >= tabSince(w, tid) { return "DONE" }
+        return "RUNNING"
+    }
     if a == "needs_input" { return k == "D" ? "DONE" : "WAITING" }
     return "DONE"
+}
+
+// When our hooks last changed this tab's kind ("@<tab>:<K>:<ctx>:<epoch>").
+func tabKindEpoch(_ w, _ tid: String) -> Int {
+    let v = tabPart(w, tid, 3)
+    if v == "" { return 0 }
+    return Int(v)
+}
+
+// Seconds the tab has been in its state: our timestamp for a finished tab,
+// cmux's for a running one. -1 when unknown.
+func tabElapsed(_ w, _ tid: String) -> Int {
+    if tabState(w, tid) == "DONE" && tabKindEpoch(w, tid) > 0 { return max(0, clock.epoch - tabKindEpoch(w, tid)) }
+    if tabSince(w, tid) > 0 { return max(0, clock.epoch - tabSince(w, tid)) }
+    return -1
 }
 
 func tabColor(_ s: String) -> String {
@@ -675,7 +710,7 @@ func card(_ w) -> some View {
                                 .fixedSize()
                         }
                         Text(tabState(w, "\(t.id)") == "RUNNING" || tabState(w, "\(t.id)") == "DONE"
-                                ? ago(tabSince(w, "\(t.id)") > 0 ? clock.epoch - tabSince(w, "\(t.id)") : -1)
+                                ? ago(tabElapsed(w, "\(t.id)"))
                                 : tabWord(tabState(w, "\(t.id)")))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(tabColor(tabState(w, "\(t.id)")))

@@ -110,7 +110,7 @@ push_ws() {
         k="$(kind_of "$f")"; r="$(rank "$k")"
         [ "$r" -gt 0 ] || continue
         c="$(cat "$f.ctx" 2>/dev/null)"
-        tabs="$tabs @$(basename "$f"):$(printf '%s' "$k" | cut -c1 | tr '[:lower:]' '[:upper:]'):$c"
+        tabs="$tabs @$(basename "$f"):$(printf '%s' "$k" | cut -c1 | tr '[:lower:]' '[:upper:]'):$c:$(stamp_of "$f")"
         if [ "$r" -gt "$bestrank" ]; then
             best="$k"; bestrank="$r"; ts="$(stamp_of "$f")"; ctx="$c"; top="$f"
         fi
@@ -132,7 +132,7 @@ push_ws() {
     [ -n "$ctx" ] && label="$label $ctx%"
     # Ticket, if the session has one: "k:PROJ-42", "k:#42".
     key=""; st=""; title=""
-    read -r key st title < "$top.tk" 2>/dev/null
+    [ -f "$top.tk" ] && read -r key st title < "$top.tk"
     [ -n "$key" ] && label="$label k:$key"
     [ -n "$st" ] && label="$label s:$st"
     [ -n "$title" ] && label="$label t:$title"

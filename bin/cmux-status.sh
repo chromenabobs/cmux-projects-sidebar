@@ -1,21 +1,26 @@
 #!/bin/bash
-# What a Claude Code session is waiting for, for the cmux "projects" sidebar.
+# What a coding-agent session is waiting for, for the cmux "projects" sidebar.
 #
-#   cmux-status.sh running|permission|question|done|clear
+#   cmux-status.sh running|permission|question|done|clear [codex]
+#                                      a hook event; "codex" when Codex sent it
 #   cmux-status.sh notify              # reads a Notification hook payload on stdin
-#   cmux-status.sh ctx <percent> [ticket] [rate] [cache-expiry] [status] [title]
-#                                      from the statusline, on every render
+#   cmux-status.sh ctx <percent> [ticket] [rate] [cache-expiry] [cat] [title]
+#                                      from the Claude Code statusline, every render
 #   cmux-status.sh refresh-all
 #
-# cmux 0.65 tracks every Claude Code session itself (its wrapper injects the
-# hooks): the sidebar reads `w.agents` for working / needs_input / idle /
+# Claude Code and Codex call this from their hooks. Codex has no status line
+# command, so for Codex this script reads the context reading from the
+# session's own transcript and the ticket from the shared cache itself.
+#
+# cmux tracks every agent session itself (its wrappers and `cmux hooks setup`
+# inject the hooks): the sidebar reads `w.agents` for working / needs_input / idle /
 # ended, when the state began, and the subagents under it.
 # What cmux does not know is WHY a session needs you: it labels a finished
 # turn and a blocked permission prompt the same, `needs_input`. That is the
 # one thing this script still records, through the one writable field the
 # sidebar DSL can read, progress:
 #
-#   progress.label = "<KIND> <ctx>% [#PROJ-42] [r7] @<surface>:<K>:<ctx> ..."
+#   progress.label = "<KIND> <ctx>% [k:PROJ-42] [r7] @<surface>:<K>:<ctx> ..."
 #   progress.value = (transition_epoch - EPOCH_BASE) / 1e8
 #
 # KIND (RUNNING | PERMISSION | QUESTION | DONE) is the most urgent surface's;
@@ -23,6 +28,7 @@
 # @ token is one surface (tab) with its own kind (R/P/Q/D) and ctx, so the
 # sidebar can draw a line per tab. Tokens are found by their
 # prefix, never by position. Also, all from the top surface:
+#   k:PROJ-42      ticket key as its tracker writes it (k:#42 for GitHub)
 #   s:I            ticket status: I(n progress) R(eview) D(one) B(locked) O(pen)
 #   t:Some_title   ticket title, ASCII, spaces as _
 #   c<epoch>       when the prompt cache goes cold (0 = cold now)
@@ -36,7 +42,7 @@
 # Cache layout ($ROOT/<workspace-uuid>/):
 #   <surface-uuid>       "<kind> <transition-epoch>"
 #   <surface-uuid>.ctx   "<percent>"                   written by the statusline
-#   <surface-uuid>.tk    "<JIRA-KEY> <S> <title_>"     ditto, the claimed ticket
+#   <surface-uuid>.tk    "<key> <cat> <title_>"        ditto, the claimed ticket
 #   <surface-uuid>.cache "<cold-at epoch>"             ditto, to the minute
 #   <surface-uuid>.git   "<oldest-change epoch>|0"     at the end of each turn
 # $ROOT/.rate            "<5h used percent>"           account-wide
@@ -44,6 +50,7 @@
 CMUX="${CMUX_CLAUDE_HOOK_CMUX_BIN:-/Applications/cmux.app/Contents/Resources/bin/cmux}"
 [ -x "$CMUX" ] || CMUX="$(command -v cmux)" || exit 0
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$HOME/.cache/cmux-sidebar"
 EPOCH_BASE=1780000000   # ~Jun 2026; see the encoding note in push_ws
 SETTLE_SECS=3           # quiet period after which a workspace is re-pushed from cache
@@ -123,12 +130,10 @@ push_ws() {
     # ~0.01s; good until roughly 2029.
     value="$(awk -v t="$ts" -v b="$EPOCH_BASE" 'BEGIN{v=(t-b)/100000000; if(v>1)v=1; if(v<0)v=0; printf "%.10f", v}')"
     [ -n "$ctx" ] && label="$label $ctx%"
-    # Ticket, if the session has one: "#PROJ-42".
+    # Ticket, if the session has one: "k:PROJ-42", "k:#42".
+    key=""; st=""; title=""
     read -r key st title < "$top.tk" 2>/dev/null
-    case "$key" in
-        ?*-[0-9]*) label="$label #$key" ;;
-        *) st=""; title="" ;;
-    esac
+    [ -n "$key" ] && label="$label k:$key"
     [ -n "$st" ] && label="$label s:$st"
     [ -n "$title" ] && label="$label t:$title"
     rate="$(cat "$ROOT/.rate" 2>/dev/null)"
@@ -190,7 +195,53 @@ if [ "$1" != "ctx" ]; then   # ctx fires on every statusline render: too noisy
     fi
 fi
 
+# Write the ticket file; returns 0 when it changed. $1 key, $2 cat, $3 title.
+write_tk() {
+    local tk="" t
+    if [ -n "$1" ]; then
+        # ASCII only (a multi-byte label loses its prefix in cmux), spaces
+        # as _, so the title stays one token.
+        t="$(printf '%s' "$3" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null \
+             | tr -c 'A-Za-z0-9.,:()/+#-' '_' | tr -s '_' | cut -c1-60 | sed 's/^_//; s/_$//')"
+        tk="$1 ${2:-O} $t"
+    fi
+    [ "$(cat "$FILE.tk" 2>/dev/null)" = "$tk" ] && return 1
+    if [ -n "$tk" ]; then printf '%s' "$tk" > "$FILE.tk"; else rm -f "$FILE.tk"; fi
+    return 0
+}
+
+# Codex: context % from the last token_count event in the session transcript,
+# computed the way Codex's own gauge does (a 12k-token baseline off both), and
+# the ticket from the shared cache. $1 = the hook payload.
+codex_extras() {
+    local payload="$1" tp sid cwd pct
+    IFS=$'\t' read -r tp sid cwd < <(printf '%s' "$payload" \
+        | jq -r '[.transcript_path // "", .session_id // "", .cwd // ""] | @tsv' 2>/dev/null)
+    if [ -n "$tp" ] && [ -f "$tp" ]; then
+        pct="$(tail -n 300 "$tp" 2>/dev/null | grep '"token_count"' | tail -n 1 | jq -r '
+            .payload.info as $i | if $i == null then empty else
+            (($i.last_token_usage.total_tokens // 0) - 12000) as $u
+            | (($i.model_context_window // 0) - 12000) as $w
+            | if $w <= 0 then empty elif $u <= 0 then 0 else ($u * 100 / $w | floor | if . > 100 then 100 else . end) end end' 2>/dev/null)"
+        [ -n "$pct" ] && printf '%s' "$pct" > "$FILE.ctx"
+    fi
+    if [ -f "$HERE/lib-ticket.sh" ]; then
+        . "$HERE/lib-ticket.sh"
+        ticket_lookup "$sid" "${cwd:-$PWD}"
+        write_tk "$t_display" "$t_cat" "$t_summary"
+    fi
+    return 0
+}
+
 EVENT="$1"
+AGENT="$2"
+PAYLOAD=""
+if [ "$AGENT" = "codex" ]; then
+    case "$EVENT" in
+        done|question|permission) PAYLOAD="$(cat)" ;;
+        running) [ "$(kind_of "$FILE")" = "running" ] || PAYLOAD="$(cat)" ;;
+    esac
+fi
 if [ "$EVENT" = "notify" ]; then
     # A Notification hook: the payload's notification_type says what kind of
     # attention is wanted. idle_prompt arrives ~60s after a turn ends and is
@@ -209,25 +260,11 @@ case "$EVENT" in
         # From the statusline on every render: only pushes when something the
         # sidebar shows changed (whole percent, ticket, rate limit, the cache
         # expiry to the minute), so it never floods cmux's main thread.
-        pct="$2"; key="$3"; rate="$4"; cexp="$5"; status="$6"; title="$7"
+        pct="$2"; key="$3"; rate="$4"; cexp="$5"; cat="$6"; title="$7"
         [ -n "$pct" ] || exit 0
         changed=0
         [ "$(cat "$FILE.ctx" 2>/dev/null)" = "$pct" ] || { printf '%s' "$pct" > "$FILE.ctx"; changed=1; }
-        tk=""
-        if [ -n "$key" ]; then
-            case "$status" in
-                "In Progress") s=I ;; "In Review") s=R ;; Done) s=D ;; Blocked*) s=B ;; *) s=O ;;
-            esac
-            # ASCII only (a multi-byte label loses its prefix in cmux), spaces
-            # as _, so the title stays one token.
-            t="$(printf '%s' "$title" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null \
-                 | tr -c 'A-Za-z0-9.,:()/+#-' '_' | tr -s '_' | cut -c1-60 | sed 's/^_//; s/_$//')"
-            tk="$key $s $t"
-        fi
-        if [ "$(cat "$FILE.tk" 2>/dev/null)" != "$tk" ]; then
-            if [ -n "$tk" ]; then printf '%s' "$tk" > "$FILE.tk"; else rm -f "$FILE.tk"; fi
-            changed=1
-        fi
+        write_tk "$key" "$cat" "$title" && changed=1
         if [ -n "$cexp" ]; then
             cexp=$(( cexp / 60 * 60 ))
             [ "$(cat "$FILE.cache" 2>/dev/null)" = "$cexp" ] || { printf '%s' "$cexp" > "$FILE.cache"; changed=1; }
@@ -244,14 +281,17 @@ case "$EVENT" in
         # PostToolUse fires after every tool call; the common case is that we
         # are already running, and then there is nothing to do.
         [ "$(kind_of "$FILE")" = "running" ] && exit 0
-        write_kind "$FILE" running ;;
+        write_kind "$FILE" running
+        [ -n "$PAYLOAD" ] && codex_extras "$PAYLOAD" ;;
 
     permission|question)
-        write_kind "$FILE" "$EVENT" ;;
+        write_kind "$FILE" "$EVENT"
+        [ -n "$PAYLOAD" ] && codex_extras "$PAYLOAD" ;;
 
     done)
         write_kind "$FILE" done
-        git_age > "$FILE.git" ;;
+        git_age > "$FILE.git"
+        [ -n "$PAYLOAD" ] && codex_extras "$PAYLOAD" ;;
 
     clear)
         rm -f "$FILE" "$FILE".* ;;

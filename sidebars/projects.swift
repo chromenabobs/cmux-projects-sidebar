@@ -2,8 +2,8 @@
 //
 // Two sources, deliberately split:
 //
-//   w.agents            cmux's own view of every Claude Code session in the
-//                       workspace: status working / needs_input / idle / ended,
+//   w.agents            cmux's own view of every coding-agent session in the
+//                       workspace (Claude Code, Codex, Gemini, OpenCode...): status working / needs_input / idle / ended,
 //                       sinceEpoch (when that state began), children (subagents).
 //                       This is liveness, and it needs no hook of ours.
 //   w.progress          pushed by bin/cmux-status.sh: WHY a session needs you.
@@ -204,7 +204,7 @@ func rowOpacity(_ w) -> Double {
 
 // ---------------------------------------------------------------- label tokens
 //
-// The label is "KIND 17% #PROJ-42 r7 @<surface>:<K>:<ctx> ...". Tokens are found
+// The label is "KIND 17% k:PROJ-42 r7 @<surface>:<K>:<ctx> ...". Tokens are found
 // by prefix or suffix, never by position, and read as text: no numeric
 // conversion, so nothing here can silently return 0.
 
@@ -218,9 +218,11 @@ func ctxToken(_ w) -> String {
     return t.count > 0 ? t.first : ""
 }
 
+// "k:ENG-123" or "k:#42": the ticket the session is on, as its tracker writes it.
 func ticketToken(_ w) -> String {
-    let t = labelTokens(w).filter { $0.hasPrefix("#") }
-    return t.count > 0 ? t.first : ""
+    let t = labelTokens(w).filter { $0.hasPrefix("k:") }
+    if t.count == 0 { return "" }
+    return "\(t.first)".replacingOccurrences(of: "k:", with: "")
 }
 
 // "r7" -> "7%": the account's 5-hour rate limit.
@@ -359,13 +361,52 @@ func showGit(_ w) -> Bool {
 // ---------------------------------------------------------------- resume
 //
 // A session cmux remembers but is not running. The tab's shell is still
-// there, so resuming is typing `claude --continue` into it.
+// there, so resuming is typing the agent's own resume command into it, with
+// the session id cmux recorded. Unknown agents get no button.
 
 func ghostTab(_ w) -> String {
     if w.agents == nil { return "" }
-    let g = w.agents.filter { $0.pid == nil }
+    let g = w.agents.filter { $0.pid == nil && resumeFor("\($0.kind)", "\($0.id)") != "" }
     if g.count == 0 { return "" }
     return "\(g.first.panelId)"
+}
+
+func ghostResume(_ w) -> String {
+    if w.agents == nil { return "" }
+    let g = w.agents.filter { $0.pid == nil && resumeFor("\($0.kind)", "\($0.id)") != "" }
+    if g.count == 0 { return "" }
+    return resumeFor("\(g.first.kind)", "\(g.first.id)") + "\n"
+}
+
+// Each agent's native resume command, as cmux itself uses them.
+func resumeFor(_ kind: String, _ id: String) -> String {
+    if id == "" { return "" }
+    if kind == "claude" { return "claude --resume \(id)" }
+    if kind == "codex" { return "codex resume \(id)" }
+    if kind == "gemini" { return "gemini --resume \(id)" }
+    if kind == "opencode" { return "opencode --session \(id)" }
+    if kind == "amp" { return "amp threads continue \(id)" }
+    if kind == "cursor" { return "cursor-agent --resume \(id)" }
+    if kind == "copilot" { return "copilot --resume \(id)" }
+    if kind == "factory" { return "droid --resume \(id)" }
+    if kind == "grok" { return "grok -r \(id)" }
+    if kind == "pi" { return "pi --session \(id)" }
+    if kind == "omp" { return "omp --session \(id)" }
+    if kind == "kiro" { return "kiro-cli chat --resume-id \(id)" }
+    if kind == "kimi" { return "kimi --resume \(id)" }
+    if kind == "qoder" { return "qodercli --resume \(id)" }
+    if kind == "codebuddy" { return "codebuddy --resume \(id)" }
+    return ""
+}
+
+// The agent on a row, for any agent that is not Claude Code: "Codex",
+// "Gemini". Empty for Claude, so a Claude-only setup looks as before.
+func agentName(_ w) -> String {
+    if w.agents == nil { return "" }
+    let live = w.agents.filter { $0.pid != nil }
+    if live.count == 0 { return "" }
+    if "\(live.first.kind)" == "claude" { return "" }
+    return "\(live.first.name)"
 }
 
 // ---------------------------------------------------------------- tabs
@@ -446,7 +487,7 @@ func promptText(_ w) -> String {
     return p
 }
 
-// Claude names its tab after what the session is doing; prefer that, then
+// Agents name their tab after what the session is doing; prefer that, then
 // the last prompt.
 func summaryText(_ w) -> String {
     if w.tabs != nil {
@@ -519,6 +560,12 @@ func card(_ w) -> some View {
                 .background("#11121a")
                 .cornerRadius(5)
                 .fixedSize()
+            if agentName(w) != "" {
+                Text(agentName(w))
+                    .font(.system(size: 10))
+                    .foregroundColor("#7f88b0")
+                    .fixedSize()
+            }
             if stateOf(w) != "RUNNING" && cacheText(w) != "" {
                 Text(cacheText(w))
                     .font(.system(size: 10, design: .monospaced))
@@ -553,7 +600,7 @@ func card(_ w) -> some View {
             Spacer(minLength: 0)
         }
 
-        // The ticket this session claimed, coloured by its Jira status.
+        // The ticket this session claimed, coloured by its tracker's status.
         if ticketToken(w) != "" {
             HStack(spacing: 5) {
                 Text(ticketToken(w))
@@ -695,7 +742,7 @@ func slim(_ w) -> some View {
         Spacer(minLength: 4)
         if isGhost(w) && ghostTab(w) != "" {
             Button(action: {
-                cmux("surface.send_text", workspace_id: w.id, surface_id: ghostTab(w), text: "claude --continue\n")
+                cmux("surface.send_text", workspace_id: w.id, surface_id: ghostTab(w), text: ghostResume(w))
                 cmux("surface.focus", surface_id: ghostTab(w))
             }) {
                 HStack(spacing: 3) {

@@ -3,24 +3,25 @@
 #
 #   ./install.sh                     everything below
 #   ./install.sh --keep-statusline   leave your own Claude Code status line alone
-#                                    (the sidebar then shows no context %)
+#                                    (Claude rows then show no context %)
+#   ./install.sh --no-codex          do not add hooks to Codex
 #
 #   - symlinks the sidebar files into ~/.config/cmux/sidebars/ (so edits here
 #     hot-reload straight into cmux, no copy step)
-#   - registers Claude Code lifecycle hooks in ~/.claude/settings.json
-#   - points the statusLine at bin/cmux-statusline.sh: one line with a context
-#     gauge, cache countdown, rate limit and (optionally) a Jira ticket, plus
-#     the context % the sidebar shows
-#   - points subagentStatusLine at bin/subagent-statusline.sh: each row in the
-#     agent panel labelled by agent type, elapsed time and tokens
-#   - registers bin/claude-ticket.py as an async PostToolUse(Bash) hook, which
-#     notes the Jira ticket a session claims (a no-op unless Jira is configured)
+#   - Claude Code (~/.claude/settings.json): lifecycle hooks, a ticket hook,
+#     the status line (context, cache, rate limit, ticket) and the subagent
+#     panel rows
+#   - Codex, when ~/.codex exists (~/.codex/hooks.json): the same lifecycle
+#     hooks and ticket hook. Codex asks you to approve new hooks once: run
+#     `/hooks` inside Codex
+#   - any other agent cmux supports (Gemini, OpenCode, Amp, Cursor...) needs
+#     nothing from here: `cmux hooks setup` gives the sidebar its state
 #
-# The paths written into settings.json point at wherever this folder is, so
-# clone it somewhere permanent first. If you move it, run ./install.sh again.
+# The paths written into settings point at wherever this folder is, so clone
+# it somewhere permanent first. If you move it, run ./install.sh again.
 #
-# Everything is an idempotent merge — re-running is a safe update. A timestamped
-# backup of settings.json is written to ./backups/ before any change.
+# Everything is an idempotent merge: re-running is a safe update, and nothing
+# that is not ours is touched. Timestamped backups go to ./backups/ first.
 #
 # Uninstall with ./uninstall.sh.
 
@@ -29,19 +30,25 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SIDEBAR_DIR="$HOME/.config/cmux/sidebars"
 SETTINGS="$HOME/.claude/settings.json"
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+CODEX_HOOKS="$CODEX_DIR/hooks.json"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/cmux-projects-sidebar"
 BACKUP_DIR="$HERE/backups/$(date +%Y%m%d-%H%M%S)"
 
-CMUX="${CMUX_CLAUDE_HOOK_CMUX_BIN:-/Applications/cmux.app/Contents/Resources/bin/cmux}"
-[ -x "$CMUX" ] || CMUX="$(command -v cmux)" || { echo "cmux CLI not found"; exit 1; }
-
 KEEP_STATUSLINE=0
+CODEX=1
 for arg in "$@"; do
     case "$arg" in
         --keep-statusline) KEEP_STATUSLINE=1 ;;
-        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+        --no-codex) CODEX=0 ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg"; exit 2 ;;
     esac
 done
+[ -d "$CODEX_DIR" ] || CODEX=0
+
+CMUX="${CMUX_CLAUDE_HOOK_CMUX_BIN:-/Applications/cmux.app/Contents/Resources/bin/cmux}"
+[ -x "$CMUX" ] || CMUX="$(command -v cmux)" || { echo "cmux CLI not found"; exit 1; }
 
 echo "==> cmux projects sidebar"
 
@@ -54,14 +61,16 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 
-chmod +x "$HERE"/bin/*.sh
+chmod +x "$HERE"/bin/*.sh "$HERE"/bin/*.py
 
 # ---------------------------------------------------------------- backup
-if [ -f "$SETTINGS" ]; then
-    mkdir -p "$BACKUP_DIR"
-    cp "$SETTINGS" "$BACKUP_DIR/settings.json"
-    echo "    backed up settings.json -> $BACKUP_DIR/settings.json"
-fi
+for f in "$SETTINGS" "$CODEX_HOOKS"; do
+    if [ -f "$f" ]; then
+        mkdir -p "$BACKUP_DIR"
+        cp "$f" "$BACKUP_DIR/$(basename "$(dirname "$f")")-$(basename "$f")"
+    fi
+done
+if [ -d "$BACKUP_DIR" ]; then echo "    backed up settings -> $BACKUP_DIR"; fi
 
 # ---------------------------------------------------------------- sidebars
 mkdir -p "$SIDEBAR_DIR"
@@ -71,100 +80,122 @@ done
 echo "    linked $(ls -1 "$HERE"/sidebars/*.swift | wc -l | tr -d ' ') sidebar(s) into $SIDEBAR_DIR"
 
 # ---------------------------------------------------------------- hooks
-python3 - "$SETTINGS" "$HERE" "$KEEP_STATUSLINE" <<'PY'
+python3 - "$HERE" "$SETTINGS" "$CODEX_HOOKS" "$KEEP_STATUSLINE" "$CODEX" <<'PY'
 import json, os, sys
 
-settings_path, here, keep_statusline = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+here, settings_path, codex_path = sys.argv[1], sys.argv[2], sys.argv[3]
+keep_statusline, codex = sys.argv[4] == "1", sys.argv[5] == "1"
 status = os.path.join(here, "bin", "cmux-status.sh")
+ticket = os.path.join(here, "bin", "ticket.py")
 statusline = os.path.join(here, "bin", "cmux-statusline.sh")
+subagent = os.path.join(here, "bin", "subagent-statusline.sh")
 
-try:
-    with open(settings_path) as fh:
-        cfg = json.load(fh)
-except FileNotFoundError:
-    cfg = {}
+# How we recognise our own entries, including ones from older installs.
+MARKS = ("cmux-status.sh", "ticket.py", "claude-ticket.py")
 
-# kind -> (event, matcher, async, timeout). Liveness (working / idle / ended)
-# is cmux's own since 0.65; these record only what cmux cannot
-# tell: whether a session stopped for a permission, a question, or because it
-# finished. `notify` reads notification_type off the payload and maps it.
-WANT = [
-    ("running",    "UserPromptSubmit",  "",                False, 5),
-    ("running",    "PostToolUse",       "",                True,  5),   # a granted permission or an answered question
-    ("question",   "PreToolUse",        "AskUserQuestion", True,  5),
-    ("permission", "PermissionRequest", "",                True,  5),
-    ("notify",     "Notification",      "",                True,  5),
-    ("done",       "Stop",              "",                False, 5),
-    ("clear",      "SessionEnd",        "",                False, 2),
+
+def load(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+
+
+def save(path, cfg):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+
+
+def merge(cfg, want):
+    """Drop every hook of ours, then add `want`: (event, matcher, command, async, timeout)."""
+    hooks = cfg.setdefault("hooks", {})
+    for event, groups in list(hooks.items()):
+        for g in groups:
+            g["hooks"] = [h for h in g.get("hooks", []) if not any(m in h.get("command", "") for m in MARKS)]
+        hooks[event] = [g for g in groups if g.get("hooks")]
+        if not hooks[event]:
+            del hooks[event]
+    for event, matcher, cmd, is_async, timeout in want:
+        entry = {"type": "command", "command": cmd, "timeout": timeout}
+        if is_async:
+            entry["async"] = True
+        hooks.setdefault(event, []).append({"matcher": matcher, "hooks": [entry]})
+    return len(want)
+
+
+def st(kind, agent=""):
+    return f'"{status}" {kind}' + (f" {agent}" if agent else "")
+
+
+# Liveness (working / idle / ended) is cmux's own. These record only what cmux
+# cannot tell: whether a session stopped for a permission, a question, or
+# because it finished. The ticket hook notes an issue the session changed.
+CLAUDE = [
+    ("UserPromptSubmit",  "",                st("running"),    False, 5),
+    ("PostToolUse",       "",                st("running"),    True,  5),  # a granted permission or answered question
+    ("PreToolUse",        "AskUserQuestion", st("question"),   True,  5),
+    ("PermissionRequest", "",                st("permission"), True,  5),
+    ("Notification",      "",                st("notify"),     True,  5),
+    ("Stop",              "",                st("done"),       False, 5),
+    ("SessionEnd",        "",                st("clear"),      False, 2),
+    ("PostToolUse",       "Bash|mcp__.*",    f'"{ticket}" hook', True, 5),
 ]
 
-MARK = "cmux-status.sh"  # how we recognise (and later remove) our own entries
+# Codex's hooks mirror Claude Code's (codex-cli 0.124+). Timeouts are seconds;
+# SessionEnd allows at most 3. A question is the request_user_input tool.
+CODEX = [
+    ("UserPromptSubmit",  "",                   st("running", "codex"),    False, 5),
+    ("PostToolUse",       "",                   st("running", "codex"),    True,  5),
+    ("PreToolUse",        "request_user_input", st("question", "codex"),   True,  5),
+    ("PermissionRequest", "",                   st("permission", "codex"), True,  5),
+    ("Stop",              "",                   st("done", "codex"),       False, 5),
+    ("SessionEnd",        "",                   st("clear", "codex"),      False, 3),
+    ("PostToolUse",       "",                   f'"{ticket}" hook',        True,  5),
+]
 
-hooks = cfg.setdefault("hooks", {})
+cfg = load(settings_path)
+n = merge(cfg, CLAUDE)
+# Status line: the old one stays in the backup. refreshInterval keeps the cache
+# countdown and rate-limit reset current while the session is idle.
+if not keep_statusline:
+    cfg["statusLine"] = {"type": "command", "command": statusline, "refreshInterval": 30}
+cfg["subagentStatusLine"] = {"type": "command", "command": subagent}
+save(settings_path, cfg)
+print(f"    Claude Code: {n} hooks, " + ("status line left as it was" if keep_statusline else "status line") + ", subagent rows")
 
-# Drop every previous entry of ours, whatever event or kind it was registered
-# under, so a kind that no longer exists does not linger from an older install.
-for event, groups in list(hooks.items()):
-    for g in groups:
-        g["hooks"] = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
-    hooks[event] = [g for g in groups if g.get("hooks")]
-    if not hooks[event]:
-        del hooks[event]
-
-added = 0
-for state, event, matcher, is_async, timeout in WANT:
-    cmd = f'"{status}" {state}'
-    groups = hooks.setdefault(event, [])
-    entry = {"type": "command", "command": cmd, "timeout": timeout}
-    if is_async:
-        entry["async"] = True
-    groups.append({"matcher": matcher, "hooks": [entry]})
-    added += 1
-
-# The session's Jira ticket for the status line: after each Bash
-# call, note a `twg jira workitem update --status` this session ran. Async, so it
-# never slows a tool call.
-ticket = os.path.join(here, "bin", "claude-ticket.py")
-groups = hooks.setdefault("PostToolUse", [])
-for g in groups:
-    g["hooks"] = [h for h in g.get("hooks", []) if "claude-ticket.py" not in h.get("command", "")]
-groups[:] = [g for g in groups if g.get("hooks")]
-groups.append({"matcher": "Bash", "hooks": [
-    {"type": "command", "command": f'"{ticket}" hook', "timeout": 5, "async": True}]})
-added += 1
-
-# statusline: keep the old one in the backup, swap in ours (idempotent).
-# refreshInterval keeps the cache countdown and rate-limit reset current while
-# the session is idle, when no event would re-run it.
-want = {"type": "command", "command": statusline, "refreshInterval": 30}
-if not keep_statusline and cfg.get("statusLine") != want:
-    cfg["statusLine"] = want
-
-# Subagent rows in the agent panel: agent type, elapsed, tokens,
-# then the task, instead of the default name · description · token count.
-subagent = os.path.join(here, "bin", "subagent-statusline.sh")
-want = {"type": "command", "command": subagent}
-if cfg.get("subagentStatusLine") != want:
-    cfg["subagentStatusLine"] = want
-
-os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-with open(settings_path, "w") as fh:
-    json.dump(cfg, fh, indent=2)
-    fh.write("\n")
-
-print(f"    registered {added} hook(s) in {settings_path}")
-if keep_statusline:
-    print("    statusLine left as it was (--keep-statusline)")
-else:
-    print(f"    statusLine -> {statusline} (every 30s)")
-print(f"    subagentStatusLine -> {subagent}")
+if codex:
+    c = load(codex_path)
+    n = merge(c, CODEX)
+    save(codex_path, c)
+    print(f"    Codex: {n} hooks in {codex_path}")
 PY
+
+# A config from the first release (Jira only) becomes the new tracker config.
+if [ -f "$CONF_DIR/jira.json" ] && [ ! -f "$CONF_DIR/tickets.json" ]; then
+    python3 - "$CONF_DIR" <<'PY'
+import json, sys
+d = sys.argv[1]
+old = json.load(open(f"{d}/jira.json"))
+provs = [{"type": "jira", "site": old["site"], "via": "twg"}] if old.get("site") else []
+for proj, site in (old.get("sites") or {}).items():
+    provs.insert(0, {"type": "jira", "site": site, "via": "twg", "twg_site": site, "projects": [proj]})
+json.dump({"providers": provs}, open(f"{d}/tickets.json", "w"), indent=2)
+PY
+    echo "    converted jira.json -> tickets.json"
+fi
 
 # ---------------------------------------------------------------- activate
 "$CMUX" sidebar validate 2>&1 | sed 's/^/    /'
 echo
 echo "Done. Pick it with:  cmux sidebar select projects"
-echo "Or preview in a pane: cmux sidebar open projects"
 echo
-echo "Hooks take effect on the NEXT Claude Code turn in each session; the"
-echo "statusline change takes effect when a session next restarts."
+echo "Hooks take effect on the NEXT turn in each session; the status line when a"
+echo "Claude Code session restarts."
+if [ "$CODEX" = 1 ]; then
+    echo "Codex: open codex and run /hooks once to approve the new hooks."
+fi
+echo "Other agents (Gemini, OpenCode, Amp, Cursor...): cmux hooks setup"
+echo "Tickets from Jira, Linear, GitHub, Plane or Beads: see TRACKERS.md"

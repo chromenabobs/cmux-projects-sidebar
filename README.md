@@ -1,10 +1,10 @@
 # cmux projects sidebar
 
-A custom [cmux](https://cmux.com) sidebar for people who run
-[Claude Code](https://claude.com/claude-code) in several projects at once. It
-replaces the tab tree with **one row per workspace**, showing what each Claude
-Code session is doing, how long it has been in that state, and how much of its
-context window is gone.
+A custom [cmux](https://cmux.com) sidebar for people who run coding agents
+(Claude Code, Codex, Gemini CLI, OpenCode and the rest) in several projects at
+once. It replaces the tab tree with **one row per workspace**, showing what
+each agent session is doing, how long it has been in that state, how much of
+its context window is gone, and which ticket it is working on.
 
 The useful question with five agents running is "which one needs me, and how
 long has it been waiting?" This answers it at a glance.
@@ -16,7 +16,8 @@ long has it been waiting?" This answers it at a glance.
 ```
 
 It also ships a one-line Claude Code status line and nicer rows for the
-subagent panel. Both are optional.
+subagent panel, and can show each session's ticket from Jira, Linear, GitHub
+Issues, Plane or Beads.
 
 ## Install
 
@@ -37,7 +38,8 @@ cmux sidebar select projects
 Clone it anywhere you like, but somewhere permanent: `install.sh` points cmux
 and Claude Code at the folder it runs from. Moved it? Run `./install.sh` again.
 
-**Requirements:** macOS, cmux 0.65 or newer, Claude Code, `jq`, `python3`, `git`.
+**Requirements:** macOS, cmux 0.65 or newer, `jq`, `python3`, `git`, and at
+least one coding agent.
 
 [INSTALL.md](INSTALL.md) has the full steps, what changes on your machine, and
 how to check it worked. `./uninstall.sh` removes exactly what was added.
@@ -59,8 +61,9 @@ how to check it worked. `./uninstall.sh` removes exactly what was added.
 | `warm 12m` / `cold` | prompt cache on a finished session: reply while warm and the context is not rebuilt |
 | `compacts soon` | context past 80% |
 | git line | only when there is something to say: a non-main branch, uncommitted work and how old it is (amber after a day, red after three), a PR |
-| `resume` | on an idle row whose session cmux remembers: types `claude --continue` into that tab |
-| ticket | optional Jira ticket the session claimed (see below) |
+| agent name | `Codex`, `Gemini`, ... on rows not running Claude Code |
+| `resume` | on an idle row whose session cmux remembers: types that agent's own resume command into the tab |
+| ticket | optional: the issue the session is working on, coloured by status ([TRACKERS.md](TRACKERS.md)) |
 
 **Sections.** *Needs you* comes first, whatever the manual order. *Active* is
 every other live project, in your drag order. *Idle* folds the rest into one
@@ -72,14 +75,15 @@ fades green → amber → grey as it goes cold.
 
 ## How it works
 
-**Liveness is cmux's.** Since 0.65, cmux wraps the `claude` command in its
-terminals and tracks every session itself: `w.agents[]` in the sidebar DSL
+**Liveness is cmux's.** Since 0.65, cmux wraps `claude`, `codex` and other
+agents in its terminals (or hooks them with `cmux hooks setup`) and tracks
+every session itself: `w.agents[]` in the sidebar DSL
 carries `working` / `needs_input` / `idle` / `ended`, when that state began,
 and the subagents.
 
 **Why it stopped is ours.** cmux reports a finished turn and a blocked
-permission prompt the same way, `needs_input`. Claude Code's hooks can tell them
-apart (`PermissionRequest`, `AskUserQuestion`, `Notification`, `Stop`), so
+permission prompt the same way, `needs_input`. Claude Code's and Codex's hooks
+can tell them apart (`PermissionRequest`, a question tool, `Stop`), so
 `bin/cmux-status.sh` records the reason and pushes it through the one writable
 per-workspace field the sidebar can read, `progress`:
 
@@ -115,23 +119,31 @@ Agent    done    8k             summarise the three READMEs
 Agent type coloured by family, elapsed time, tokens, a token-trend spark (a flat
 line on a running agent means it has stopped producing), then the task.
 
-## Jira ticket (optional, off by default)
+## Which agents
 
-If you track work in Jira with Atlassian's TWG CLI (`twg`), the status line and
-sidebar can show the ticket each session is working on, with its status and
-title. A session "claims" a ticket when it runs
-`twg jira workitem update --id KEY --status "In Progress"`; the status line
-also falls back to a key at the start of the branch name (`proj-42-fix-thing`).
+cmux itself tracks every agent it integrates with, so every row gets its
+running / needs-you / done state, timer and resume button from cmux. This
+project adds the detail cmux cannot see, per agent:
 
-Turn it on by creating `~/.config/cmux-projects-sidebar/jira.json`:
+| Agent | Row state | Why it stopped (permission / question / done) | Context % | Ticket |
+|---|---|---|---|---|
+| Claude Code | yes | yes | yes, from the status line | yes |
+| Codex CLI (0.124+) | yes | yes | yes, from its session file | yes |
+| Gemini CLI, OpenCode, Amp, Cursor CLI, Copilot CLI, Factory, Kiro, Grok, Pi... | yes, after `cmux hooks setup` | cmux's own "needs input" | no | from the branch name |
 
-```json
-{ "site": "yourcompany.atlassian.net" }
-```
+Claude Code works out of the box in a cmux terminal. For everything else, run
+`cmux hooks setup` once; it installs cmux's integration for every supported
+agent on your PATH. `install.sh` then adds this project's hooks to Codex when
+`~/.codex` exists. Codex asks you to approve new hooks once: start `codex` and
+run `/hooks`.
 
-Projects on another Atlassian site can be added with
-`"sites": { "OTHER": "other.atlassian.net" }`. Without the file, none of this
-runs. See `jira.example.json`.
+## Tickets (optional)
+
+Turn on by creating `~/.config/cmux-projects-sidebar/tickets.json`. Built in:
+**Jira, Linear, GitHub Issues, Plane, Beads**, and any other tracker through
+a command of your own. A session claims the issue it moves to in progress;
+otherwise a ticket in the branch name is used. Setup for each tool is in
+[TRACKERS.md](TRACKERS.md).
 
 ## Files
 
@@ -139,10 +151,11 @@ runs. See `jira.example.json`.
 |---|---|
 | `sidebars/projects.swift` | the sidebar |
 | `sidebars/probe.swift` | diagnostic: dumps every field the sidebar DSL can see |
-| `bin/cmux-status.sh` | hook: records why a session stopped, pushes it to cmux |
-| `bin/cmux-statusline.sh` | the status line; records context % for the sidebar |
-| `bin/subagent-statusline.sh` | the subagent panel rows |
-| `bin/claude-ticket.py` | optional Jira ticket tracking |
+| `bin/cmux-status.sh` | hook (Claude Code, Codex): records why a session stopped, pushes it to cmux |
+| `bin/cmux-statusline.sh` | the Claude Code status line; records context % for the sidebar |
+| `bin/subagent-statusline.sh` | the Claude Code subagent panel rows |
+| `bin/ticket.py` | optional ticket tracking: Jira, Linear, GitHub, Plane, Beads, custom |
+| `bin/lib-ticket.sh` | reads the ticket cache for the status line and the Codex hooks |
 | `install.sh` / `uninstall.sh` | backup, symlink, idempotent settings merge |
 
 ## Debugging
@@ -161,8 +174,10 @@ usually means an unsupported construct, not missing data. Check the
 ## Known limits
 
 - `latestPrompt` only fills in for prompts sent through cmux's own text box.
-- A `claude` started outside a cmux terminal has no `w.agents` entry; the
-  sidebar then relies on the hooks alone, with no subagent count.
+- An agent started outside a cmux terminal has no `w.agents` entry; the
+  sidebar then relies on this project's hooks alone, with no subagent count.
+- Codex's context % updates when a prompt is sent and when a turn ends, not
+  continuously.
 - The sidebar re-evaluates about once a second, so timers tick at 1s.
 - The timestamp encoding is good until about 2029.
 

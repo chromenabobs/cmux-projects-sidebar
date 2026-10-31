@@ -11,21 +11,18 @@
 #   cache     minutes until the prompt cache goes cold. A pause past that point
 #             costs a full rebuild of the context on the next message
 #   5h        account-wide rate limit and when it resets; 7d only once it is high
-#   ticket    optional (needs Jira configured, see README): the one this
-#             session last moved to In Progress
-#             (bin/claude-ticket.py, a PostToolUse hook), or a key in the branch
-#             name, with its status. The title still goes to the cmux sidebar.
-#             Status comes from a cache the same script refreshes in the
-#             background, so this never waits on Jira. The key is a link (OSC 8).
+#   ticket    optional (see TRACKERS.md): the issue this session moved to in
+#             progress in Jira, Linear, GitHub, Plane, Beads or your own
+#             tracker, or one named in the branch, with its status. Read from
+#             a cache bin/ticket.py refreshes in the background, so this never
+#             waits on the network. The key is a link (OSC 8).
 #
 # Claude Code re-runs this on every event and on refreshInterval, so it stays
-# cheap: two jq calls, one git call, no network. Recording for the sidebar is a
+# cheap: three jq calls, one git call, no network. Recording for the sidebar is a
 # detached side effect, as before.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CACHE="$HOME/.cache/claude-statusline"
-JIRA_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/cmux-projects-sidebar/jira.json"
-REFRESH_AFTER=300
+. "$HERE/lib-ticket.sh"
 
 input=$(cat)
 
@@ -101,45 +98,18 @@ for p in "${parts[@]}"; do
 done
 
 # ---------------------------------------------------------------- ticket
-key=""
-if [ "$sid" != "-" ] && [ -f "$CACHE/sessions/$sid" ]; then
-  key=$(head -1 "$CACHE/sessions/$sid" | tr -d '[:space:]')
-fi
-# Fall back to a ticket key at the start of the branch name (proj-42-fix-x),
-# only when Jira is configured: otherwise "release-2" would read as a ticket.
-if [ -z "$key" ] && [ -f "$JIRA_CONFIG" ] && [ "$cwd" != "-" ] && [ -d "$cwd" ]; then
-  branch=$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null)
-  if [[ "$branch" =~ ^([A-Za-z][A-Za-z0-9]+)-([0-9]+) ]]; then
-    key="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')-${BASH_REMATCH[2]}"
-  fi
-fi
-
-ticket=""
-if [[ "$key" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
-  json="$CACHE/tickets/$key.json"
-  summary=""; status=""; url=""; fetched=0
-  if [ -f "$json" ]; then
-    IFS=$'\t' read -r summary status url fetched < <(
-      jq -r '[.summary, .status, .url, (.fetched|tostring)] | map(if . == "" or . == null then "-" else . end) | @tsv' "$json" 2>/dev/null)
-    [ "$summary" = "-" ] && summary=""; [ "$status" = "-" ] && status=""; [ "$url" = "-" ] && url=""
-  fi
-  if [ $(( now - ${fetched:-0} )) -gt $REFRESH_AFTER ] && [ -x "$HERE/claude-ticket.py" ]; then
-    ( "$HERE/claude-ticket.py" refresh "$key" >/dev/null 2>&1 & ) >/dev/null 2>&1
-  fi
-  case "$status" in
-    "In Progress") sc=$CYAN ;;
-    "In Review")   sc=$MAGENTA ;;
-    Done)          sc=$GREEN ;;
-    Blocked*)      sc=$RED ;;
-    *)             sc=$DIM ;;
+ticket_lookup "$sid" "$cwd"
+if [ -n "$t_key" ]; then
+  case "$t_cat" in
+    I) sc=$CYAN ;; R) sc=$MAGENTA ;; D) sc=$GREEN ;; B) sc=$RED ;; *) sc=$DIM ;;
   esac
   # OSC 8: the key opens the ticket (Cmd+click) once its URL is known.
-  if [ -n "$url" ]; then
-    ticket=$'\033]8;;'"$url"$'\a'"${BOLD}${key}${R}"$'\033]8;;\a'
+  if [ -n "$t_url" ]; then
+    ticket=$'\033]8;;'"$t_url"$'\a'"${BOLD}${t_display}${R}"$'\033]8;;\a'
   else
-    ticket="${BOLD}${key}${R}"
+    ticket="${BOLD}${t_display}${R}"
   fi
-  [ -n "$status" ] && ticket+=" ${sc}${status}${R}"
+  [ -n "$t_status" ] && ticket+=" ${sc}${t_status}${R}"
   line1+="${SEP}${ticket}"
 fi
 
@@ -150,7 +120,7 @@ if [ -n "$u" ] && [ -n "$CMUX_WORKSPACE_ID" ] && [ -x "$HERE/cmux-status.sh" ]; 
   cexp=""
   if [ "$warm" = "true" ] && [ "$expires" != "-" ]; then cexp=$(int "$expires")
   elif [ "$observed" = "true" ]; then cexp=0; fi
-  ( "$HERE/cmux-status.sh" ctx "$u" "$key" "$rate" "$cexp" "${status:-}" "${summary:-}" >/dev/null 2>&1 & ) >/dev/null 2>&1
+  ( "$HERE/cmux-status.sh" ctx "$u" "$t_display" "$rate" "$cexp" "$t_cat" "$t_summary" >/dev/null 2>&1 & ) >/dev/null 2>&1
 fi
 
 printf '%s' "$line1"

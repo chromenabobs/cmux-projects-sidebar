@@ -289,7 +289,8 @@ func compactsSoon(_ w) -> Bool {
 func tokenValue(_ w, _ prefix: String) -> String {
     let t = labelTokens(w).filter { $0.hasPrefix(prefix) }
     if t.count == 0 { return "" }
-    let v = "\(t.first)".replacingOccurrences(of: prefix, with: "")
+    // The "|" marks the start: a title may contain the prefix too ("first: ...").
+    let v = ("|" + "\(t.first)").replacingOccurrences(of: "|" + prefix, with: "")
     return v
 }
 

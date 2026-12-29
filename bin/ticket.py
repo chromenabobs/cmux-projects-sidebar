@@ -157,8 +157,9 @@ class Jira(Provider):
                 env["TWG_SITE"] = self.cfg["twg_site"]
             r = subprocess.run(["twg", "jira", "workitem", "get", key], capture_output=True, text=True,
                                timeout=TIMEOUT, env=env)
-            first = r.stdout.split("\n", 1)[0]
-            if r.returncode != 0 or not first.startswith(key + ":"):
+            # Not always the first line: twg 1.6 prints "✓ Completed ..." above it.
+            first = next((l for l in r.stdout.splitlines() if l.startswith(key + ":")), "")
+            if r.returncode != 0 or not first:
                 return None
             m = re.search(r"^status:\n(?:\s+\w+:.*\n)*?\s+name: (.+)$", r.stdout, re.M)
             status = m.group(1).strip() if m else ""
